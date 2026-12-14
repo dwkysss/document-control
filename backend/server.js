@@ -650,6 +650,179 @@ app.get(['/api/public/verify/:docNumber', '/api/public/verify'], async (req, res
   }
 });
 
+// ==============================================================================
+// HRIS / ESS Read-Only Integration Endpoints (Protected by X-HRIS-API-Key)
+// Registered before session-cookie requireAuth so server-to-server HRIS requests work.
+// ==============================================================================
+
+function requireHrisApiKey(req, res, next) {
+  const expectedKey = String(process.env.HRIS_INTEGRATION_KEY || '').trim();
+  if (!expectedKey) {
+    return res.status(503).json({
+      success: false,
+      error: 'HRIS_INTEGRATION_KEY belum dikonfigurasi di server Document Control.',
+    });
+  }
+  const providedKey = String(req.headers['x-hris-api-key'] || '').trim();
+  if (!providedKey) {
+    return res.status(401).json({ success: false, error: 'Header X-HRIS-API-Key wajib diisi.' });
+  }
+  const expectedBuf = Buffer.from(expectedKey, 'utf8');
+  const providedBuf = Buffer.from(providedKey, 'utf8');
+  if (
+    expectedBuf.length !== providedBuf.length ||
+    !crypto.timingSafeEqual(expectedBuf, providedBuf)
+  ) {
+    return res.status(401).json({ success: false, error: 'API key tidak valid.' });
+  }
+  return next();
+}
+
+app.get('/api/integration/documents', requireHrisApiKey, async (req, res) => {
+  try {
+    const dept = String(req.query.department || '').trim().toUpperCase();
+    if (!dept) {
+      return res.status(400).json({
+        success: false,
+        error: 'Parameter department wajib diisi.',
+      });
+    }
+    const companyCode = String(req.query.company_code || 'DJI').trim().toUpperCase();
+    const docType = String(req.query.type || '').trim().toUpperCase();
+    const q = String(req.query.q || '').trim();
+
+    const params = [dept, companyCode];
+    let sql = `
+      SELECT
+        id, doc_number, company_code, company_name, title, type, type_name,
+        department, revision, status, effective_date, approved_date, updated_at,
+        file_name, file_size, file_type, file_url, content, notes
+      FROM public.documents
+      WHERE UPPER(TRIM(status)) = 'AKTIF'
+        AND UPPER(TRIM(department)) = $1
+        AND (company_code IS NULL OR UPPER(TRIM(company_code)) = $2)
+    `;
+
+    if (docType && docType !== 'ALL') {
+      params.push(docType);
+      sql += ` AND UPPER(TRIM(type)) = $${params.length}`;
+    }
+    if (q) {
+      params.push(`%${q}%`);
+      const idx = params.length;
+      sql += ` AND (doc_number ILIKE $${idx} OR title ILIKE $${idx} OR COALESCE(type_name, '') ILIKE $${idx})`;
+    }
+
+    sql += ` ORDER BY effective_date DESC NULLS LAST, updated_at DESC, doc_number ASC`;
+
+    const { rows } = await query(sql, params);
+    const items = rows.map((r) => {
+      let hasFile = false;
+      if (r.file_url) {
+        const fname = path.basename(String(r.file_url));
+        if (fname) {
+          hasFile = fs.existsSync(path.join(uploadDir, fname));
+        }
+      }
+      return {
+        id: r.id,
+        doc_number: r.doc_number,
+        company_code: r.company_code || 'DJI',
+        company_name: r.company_name || 'PT Dentelle Jaya Infinitex',
+        title: r.title,
+        type: r.type,
+        type_name: r.type_name || r.type,
+        department: r.department,
+        revision: r.revision || '00',
+        status: r.status,
+        effective_date: r.effective_date,
+        approved_date: r.approved_date,
+        updated_at: r.updated_at,
+        file_name: r.file_name || null,
+        file_size: r.file_size || null,
+        file_type: r.file_type || null,
+        has_file: hasFile,
+        has_content: Boolean(r.content && String(r.content).trim().length > 0),
+        content: r.content || null,
+        notes: r.notes || null,
+      };
+    });
+
+    res.json({
+      success: true,
+      department: dept,
+      company_code: companyCode,
+      count: items.length,
+      documents: items,
+    });
+  } catch (err) {
+    console.error('[GET /api/integration/documents Error]', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/integration/documents/:id/file', requireHrisApiKey, async (req, res) => {
+  try {
+    const docId = String(req.params.id || '').trim();
+    const dept = String(req.query.department || '').trim().toUpperCase();
+    const companyCode = String(req.query.company_code || 'DJI').trim().toUpperCase();
+
+    if (!docId || !dept) {
+      return res.status(400).json({
+        success: false,
+        error: 'Parameter id dan department wajib diisi.',
+      });
+    }
+
+    const { rows } = await query(
+      `
+      SELECT id, doc_number, title, file_name, file_url, file_type
+      FROM public.documents
+      WHERE id = $1
+        AND UPPER(TRIM(status)) = 'AKTIF'
+        AND UPPER(TRIM(department)) = $2
+        AND (company_code IS NULL OR UPPER(TRIM(company_code)) = $3)
+      LIMIT 1
+      `,
+      [docId, dept, companyCode]
+    );
+
+    if (!rows.length) {
+      return res.status(404).json({
+        success: false,
+        error: 'Dokumen aktif tidak ditemukan untuk departemen ini.',
+      });
+    }
+
+    const doc = rows[0];
+    if (!doc.file_url) {
+      return res.status(404).json({
+        success: false,
+        error: 'Dokumen ini tidak memiliki file lampiran.',
+      });
+    }
+
+    const savedName = path.basename(String(doc.file_url));
+    const fullPath = path.resolve(uploadDir, savedName);
+    if (!fullPath.startsWith(uploadDir) || !fs.existsSync(fullPath)) {
+      return res.status(404).json({
+        success: false,
+        error: 'File lampiran tidak ditemukan di storage server.',
+      });
+    }
+
+    const downloadName = String(doc.file_name || savedName).replace(/["\r\n]/g, '_');
+    if (doc.file_type) {
+      res.setHeader('Content-Type', doc.file_type);
+    }
+    res.setHeader('Content-Disposition', `inline; filename="${downloadName}"`);
+    return res.sendFile(fullPath);
+  } catch (err) {
+    console.error('[GET /api/integration/documents/:id/file Error]', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.get('/api/auth/me', requireAuth, (req, res) => res.json({ user: req.user }));
 
 app.use('/api', requireAuth);

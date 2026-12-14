@@ -59,6 +59,7 @@ services:
       PDF_BACKUP_PASSWORD: ${PDF_BACKUP_PASSWORD:-DCS2026!}
       BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:-}
       GDRIVE_SERVICE_ACCOUNT_KEY: ${GDRIVE_SERVICE_ACCOUNT_KEY:-/app/credentials/gdrive-service-account.json}
+      HRIS_INTEGRATION_KEY: ${HRIS_INTEGRATION_KEY:-}
     ports:
       # Bound to loopback 127.0.0.1 only (Zero port collision on public host)
       - "127.0.0.1:${BACKEND_PORT:-5005}:5001"
